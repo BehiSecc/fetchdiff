@@ -430,7 +430,7 @@ func (c *cli) listCommand() *cobra.Command {
 				fmt.Fprintln(c.out, "No targets configured.")
 				return nil
 			}
-			renderTargetTable(c.out, targets, colorEnabled(c.out))
+			renderTargetTable(c.out, targets, colorEnabled(c.out), terminalWidth(c.out))
 			return nil
 		},
 	}

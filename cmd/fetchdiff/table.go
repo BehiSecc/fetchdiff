@@ -12,6 +12,7 @@ import (
 
 	"github.com/BehiSecc/fetchdiff/internal/model"
 	"golang.org/x/net/publicsuffix"
+	"golang.org/x/term"
 )
 
 const (
@@ -29,13 +30,39 @@ type palette struct {
 	enabled bool
 }
 
+const (
+	// sourceMarker separates a source's host from its file name, and
+	// sourcePathElided ends a host whose file name did not fit.
+	sourceMarker     = "/…/"
+	sourcePathElided = "/…"
+	maxSourceWidth   = 44
+	minSourceWidth   = 16
+	minNameWidth     = 16
+	// minSourceFileWidth is the least file-name room worth showing, and
+	// minShortHostWidth the least a host may shrink to make that room.
+	minSourceFileWidth = 8
+	minShortHostWidth  = 20
+)
+
+const (
+	nameColumn   = 0
+	healthColumn = 3
+	sourceColumn = 4
+)
+
 type targetTableRow struct {
 	name         string
 	resourceType string
 	every        string
 	health       string
-	source       string
+	source       compactURL
 	failing      bool
+}
+
+// compactURL is a URL reduced to its registrable host and file name.
+type compactURL struct {
+	host string
+	file string
 }
 
 func colorEnabled(out io.Writer) bool {
@@ -60,24 +87,42 @@ func (p palette) paint(code, value string) string {
 	return code + value + ansiReset
 }
 
-func renderTargetTable(out io.Writer, targets []model.Target, colors bool) {
+// terminalWidth returns the column count of the terminal behind out, or 0
+// when out is not a terminal or its size is unknown, meaning no width limit.
+func terminalWidth(out io.Writer) int {
+	file, ok := out.(*os.File)
+	if !ok || !term.IsTerminal(int(file.Fd())) {
+		return 0
+	}
+	width, _, err := term.GetSize(int(file.Fd()))
+	if err != nil {
+		return 0
+	}
+	return width
+}
+
+// renderTargetTable writes the target list. A positive maxWidth narrows the
+// SOURCE column, then the NAME column, so rows do not wrap in the terminal.
+func renderTargetTable(out io.Writer, targets []model.Target, colors bool, maxWidth int) {
 	rows := make([]targetTableRow, 0, len(targets))
 	for _, target := range targets {
 		rows = append(rows, targetTableRow{
 			name: target.Name, resourceType: shortResourceType(target.ResourceType),
 			every: compactDuration(target.Every), health: tableHealth(target),
-			source: truncateMiddle(compactSource(target.URL), 44), failing: target.ConsecutiveFailures > 0,
+			source: compactSource(target.URL), failing: target.ConsecutiveFailures > 0,
 		})
 	}
 	headers := []string{"NAME", "TYPE", "EVERY", "HEALTH", "SOURCE"}
 	widths := []int{runeWidth(headers[0]), runeWidth(headers[1]), runeWidth(headers[2]), runeWidth(headers[3]), runeWidth(headers[4])}
 	for _, row := range rows {
-		for index, value := range []string{row.name, row.resourceType, row.every, row.health, row.source} {
+		for index, value := range []string{row.name, row.resourceType, row.every, row.health, row.source.String()} {
 			if width := runeWidth(value); width > widths[index] {
 				widths[index] = width
 			}
 		}
 	}
+	widths[sourceColumn] = max(min(widths[sourceColumn], maxSourceWidth), runeWidth(headers[sourceColumn]))
+	fitTableWidths(widths, maxWidth)
 	p := palette{enabled: colors}
 	fmt.Fprintln(out, p.paint(ansiDim, tableBorder("┌", "┬", "┐", widths)))
 	writeTableRow(out, p, headers, widths, -1, true)
@@ -85,11 +130,38 @@ func renderTargetTable(out io.Writer, targets []model.Target, colors bool) {
 	for _, row := range rows {
 		failingColumn := -1
 		if row.failing {
-			failingColumn = 3
+			failingColumn = healthColumn
 		}
-		writeTableRow(out, p, []string{row.name, row.resourceType, row.every, row.health, row.source}, widths, failingColumn, false)
+		values := []string{truncateMiddle(row.name, widths[nameColumn]), row.resourceType, row.every, row.health, row.source.fit(widths[sourceColumn])}
+		writeTableRow(out, p, values, widths, failingColumn, false)
 	}
 	fmt.Fprintln(out, p.paint(ansiDim, tableBorder("└", "┴", "┘", widths)))
+}
+
+// fitTableWidths shrinks the SOURCE column, then the NAME column, down to
+// their minimum widths until the table fits maxWidth. Zero means no limit.
+func fitTableWidths(widths []int, maxWidth int) {
+	if maxWidth <= 0 {
+		return
+	}
+	excess := tableWidth(widths) - maxWidth
+	for _, column := range []struct{ index, minimum int }{{sourceColumn, minSourceWidth}, {nameColumn, minNameWidth}} {
+		if excess <= 0 {
+			return
+		}
+		if shrink := min(excess, widths[column.index]-column.minimum); shrink > 0 {
+			widths[column.index] -= shrink
+			excess -= shrink
+		}
+	}
+}
+
+func tableWidth(widths []int) int {
+	total := 1
+	for _, width := range widths {
+		total += width + 3
+	}
+	return total
 }
 
 func writeTableRow(out io.Writer, p palette, values []string, widths []int, failingColumn int, header bool) {
@@ -245,10 +317,10 @@ func compactSubday(value time.Duration) string {
 	return value.String()
 }
 
-func compactSource(rawURL string) string {
+func compactSource(rawURL string) compactURL {
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Host == "" {
-		return rawURL
+		return compactURL{host: rawURL}
 	}
 	host := strings.TrimPrefix(parsed.Hostname(), "www.")
 	if domain, domainErr := publicsuffix.EffectiveTLDPlusOne(host); domainErr == nil {
@@ -259,9 +331,35 @@ func compactSource(rawURL string) string {
 	}
 	filename := path.Base(parsed.Path)
 	if filename == "." || filename == "/" || filename == "" {
-		return host
+		return compactURL{host: host}
 	}
-	return host + "/…/" + filename
+	return compactURL{host: host, file: filename}
+}
+
+func (source compactURL) String() string {
+	if source.file == "" {
+		return source.host
+	}
+	return source.host + sourceMarker + source.file
+}
+
+// fit shortens a source without cutting through the host/file marker. The
+// file name is shown only when a readable part of it fits, and the host is
+// shortened for it only while the host stays recognizable; otherwise the
+// source becomes "host/…".
+func (source compactURL) fit(maximum int) string {
+	full := source.String()
+	if source.file == "" || runeWidth(full) <= maximum || maximum <= runeWidth(sourcePathElided) {
+		return truncateMiddle(full, maximum)
+	}
+	fileWidth := min(runeWidth(source.file), minSourceFileWidth)
+	if room := maximum - runeWidth(source.host) - runeWidth(sourceMarker); room >= fileWidth {
+		return source.host + sourceMarker + truncateMiddle(source.file, room)
+	}
+	if hostWidth := maximum - runeWidth(sourceMarker) - fileWidth; hostWidth >= minShortHostWidth {
+		return truncateMiddle(source.host, hostWidth) + sourceMarker + truncateMiddle(source.file, fileWidth)
+	}
+	return truncateMiddle(source.host, maximum-runeWidth(sourcePathElided)) + sourcePathElided
 }
 
 func truncateMiddle(value string, maximum int) string {

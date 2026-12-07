@@ -87,7 +87,7 @@ fetchdiff status
 fetchdiff doctor
 ```
 
-`fetchdiff list` shows a compact colored table; set `NO_COLOR=1` to disable color. Use `fetchdiff show NAME` for the full URL, note, and metadata. Each target has one editable note, which stays out of the compact list. `fetchdiff check` checks due targets once and exits, while `fetchdiff watch` runs continuously.
+`fetchdiff list` shows a compact colored table that fits the terminal width; set `NO_COLOR=1` to disable color. Use `fetchdiff show NAME` for the full URL, note, and metadata. Each target has one editable note, which stays out of the compact list. `fetchdiff check` checks due targets once and exits, while `fetchdiff watch` runs continuously.
 
 ## Useful flags
 
