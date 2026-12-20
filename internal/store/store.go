@@ -76,6 +76,14 @@ func (s *Store) open() (*bolt.DB, error) {
 	return db, nil
 }
 
+func (s *Store) openReadOnly() (*bolt.DB, error) {
+	db, err := bolt.Open(s.paths.Database, 0o600, &bolt.Options{ReadOnly: true, Timeout: 2 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("open state database: %w", err)
+	}
+	return db, nil
+}
+
 func (s *Store) CreateTarget(target model.Target, entry model.HistoryEntry) error {
 	db, err := s.open()
 	if err != nil {
@@ -230,6 +238,64 @@ func (s *Store) CommitTarget(target model.Target, expectedRevision uint64, entri
 	})
 }
 
+type notificationMeta struct {
+	ID         string                         `json:"id"`
+	CreatedAt  time.Time                      `json:"created_at"`
+	Deliveries map[string]model.DeliveryState `json:"deliveries"`
+	LeaseOwner string                         `json:"lease_owner,omitempty"`
+	LeaseUntil time.Time                      `json:"lease_until,omitempty"`
+}
+
+func dueNotificationKeys(bucket *bolt.Bucket, now time.Time, limit int) ([][]byte, error) {
+	type candidate struct {
+		key  []byte
+		meta notificationMeta
+	}
+	var candidates []candidate
+	if err := bucket.ForEach(func(key, value []byte) error {
+		var meta notificationMeta
+		if err := json.Unmarshal(value, &meta); err != nil {
+			return fmt.Errorf("decode notification: %w", err)
+		}
+		candidates = append(candidates, candidate{key: append([]byte(nil), key...), meta: meta})
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].meta.CreatedAt.Before(candidates[j].meta.CreatedAt)
+	})
+	earliest := make(map[string]string)
+	for _, candidate := range candidates {
+		for destination := range candidate.meta.Deliveries {
+			if earliest[destination] == "" {
+				earliest[destination] = candidate.meta.ID
+			}
+		}
+	}
+	var dueKeys [][]byte
+	for _, candidate := range candidates {
+		if len(dueKeys) >= limit {
+			break
+		}
+		meta := candidate.meta
+		if meta.LeaseOwner != "" && meta.LeaseUntil.After(now) {
+			continue
+		}
+		due := false
+		for destination, delivery := range meta.Deliveries {
+			if earliest[destination] == meta.ID && !delivery.NextAttemptAt.After(now) {
+				due = true
+				break
+			}
+		}
+		if due {
+			dueKeys = append(dueKeys, candidate.key)
+		}
+	}
+	return dueKeys, nil
+}
+
 func (s *Store) ClaimNotifications(now time.Time, owner string, lease time.Duration, limit int) ([]model.Notification, error) {
 	if owner == "" {
 		return nil, errors.New("notification lease owner cannot be empty")
@@ -240,6 +306,24 @@ func (s *Store) ClaimNotifications(now time.Time, owner string, lease time.Durat
 	if limit <= 0 {
 		limit = 50
 	}
+	ro, err := s.openReadOnly()
+	if err != nil {
+		return nil, err
+	}
+	var hasDue bool
+	err = ro.View(func(tx *bolt.Tx) error {
+		keys, err := dueNotificationKeys(tx.Bucket(notificationsBucket), now, 1)
+		if err != nil {
+			return err
+		}
+		hasDue = len(keys) > 0
+		return nil
+	})
+	_ = ro.Close()
+	if err != nil || !hasDue {
+		return nil, err
+	}
+
 	db, err := s.open()
 	if err != nil {
 		return nil, err
@@ -248,53 +332,22 @@ func (s *Store) ClaimNotifications(now time.Time, owner string, lease time.Durat
 	var claimed []model.Notification
 	err = db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(notificationsBucket)
-		type candidate struct {
-			key          []byte
-			notification model.Notification
+		keys, err := dueNotificationKeys(bucket, now, limit)
+		if err != nil {
+			return err
 		}
-		var candidates []candidate
-		if err := bucket.ForEach(func(key, value []byte) error {
+		for _, key := range keys {
+			value := bucket.Get(key)
+			if value == nil {
+				continue
+			}
 			var notification model.Notification
 			if err := json.Unmarshal(value, &notification); err != nil {
 				return fmt.Errorf("decode notification: %w", err)
 			}
-			candidates = append(candidates, candidate{key: append([]byte(nil), key...), notification: notification})
-			return nil
-		}); err != nil {
-			return err
-		}
-		sort.Slice(candidates, func(i, j int) bool {
-			return candidates[i].notification.CreatedAt.Before(candidates[j].notification.CreatedAt)
-		})
-		earliest := make(map[string]string)
-		for _, candidate := range candidates {
-			for destination := range candidate.notification.Deliveries {
-				if earliest[destination] == "" {
-					earliest[destination] = candidate.notification.ID
-				}
-			}
-		}
-		for _, candidate := range candidates {
-			if len(claimed) >= limit {
-				break
-			}
-			notification := candidate.notification
-			if notification.LeaseOwner != "" && notification.LeaseUntil.After(now) {
-				continue
-			}
-			due := false
-			for destination, delivery := range notification.Deliveries {
-				if earliest[destination] == notification.ID && !delivery.NextAttemptAt.After(now) {
-					due = true
-					break
-				}
-			}
-			if !due {
-				continue
-			}
 			notification.LeaseOwner = owner
 			notification.LeaseUntil = now.Add(lease)
-			if err := putJSON(bucket, candidate.key, notification); err != nil {
+			if err := putJSON(bucket, key, notification); err != nil {
 				return err
 			}
 			claimed = append(claimed, notification)
@@ -367,7 +420,7 @@ func (s *Store) ReleaseNotification(notificationID, owner string) error {
 }
 
 func (s *Store) Notifications() ([]model.Notification, error) {
-	db, err := s.open()
+	db, err := s.openReadOnly()
 	if err != nil {
 		return nil, err
 	}
@@ -388,18 +441,27 @@ func (s *Store) Notifications() ([]model.Notification, error) {
 }
 
 func (s *Store) NotificationCounts() (events, destinations int, err error) {
-	notifications, err := s.Notifications()
+	db, err := s.openReadOnly()
 	if err != nil {
 		return 0, 0, err
 	}
-	for _, notification := range notifications {
-		destinations += len(notification.Deliveries)
-	}
-	return len(notifications), destinations, nil
+	defer db.Close()
+	err = db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(notificationsBucket).ForEach(func(_, value []byte) error {
+			var meta notificationMeta
+			if err := json.Unmarshal(value, &meta); err != nil {
+				return fmt.Errorf("decode notification: %w", err)
+			}
+			events++
+			destinations += len(meta.Deliveries)
+			return nil
+		})
+	})
+	return events, destinations, err
 }
 
 func (s *Store) Target(nameOrID string) (model.Target, error) {
-	db, err := s.open()
+	db, err := s.openReadOnly()
 	if err != nil {
 		return model.Target{}, err
 	}
@@ -420,7 +482,7 @@ func (s *Store) Target(nameOrID string) (model.Target, error) {
 }
 
 func (s *Store) Targets() ([]model.Target, error) {
-	db, err := s.open()
+	db, err := s.openReadOnly()
 	if err != nil {
 		return nil, err
 	}
@@ -441,7 +503,7 @@ func (s *Store) Targets() ([]model.Target, error) {
 }
 
 func (s *Store) History(targetID string) ([]model.HistoryEntry, error) {
-	db, err := s.open()
+	db, err := s.openReadOnly()
 	if err != nil {
 		return nil, err
 	}
