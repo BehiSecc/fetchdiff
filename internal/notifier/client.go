@@ -34,6 +34,10 @@ type attachmentSender interface {
 	SendAttachment(context.Context, string, Attachment) error
 }
 
+type contextTextSender interface {
+	SendText(context.Context, string) error
+}
+
 type Config struct {
 	Slack      []*slack.Options      `yaml:"slack,omitempty"`
 	Discord    []*discord.Options    `yaml:"discord,omitempty"`
@@ -422,13 +426,25 @@ func (c *Client) Send(ctx context.Context, key string, message Message) error {
 		payload = string(encoded)
 	}
 	if message.Attachment != nil && destination.attachment != nil {
-		if err := destination.attachment.SendAttachment(ctx, payload, *message.Attachment); err != nil {
-			return errors.New(redact(err.Error(), destination.secrets))
+		err := destination.attachment.SendAttachment(ctx, payload, *message.Attachment)
+		if err != nil && errors.Is(err, ErrAttachmentTooLarge) {
+			if compacted, ok := compactHTMLAttachment(*message.Attachment); ok {
+				err = destination.attachment.SendAttachment(ctx, payload, compacted)
+			}
+		}
+		if err != nil {
+			return redactError(err, destination.secrets)
+		}
+		return nil
+	}
+	if textSender, ok := destination.attachment.(contextTextSender); ok {
+		if err := textSender.SendText(ctx, payload); err != nil {
+			return redactError(err, destination.secrets)
 		}
 		return nil
 	}
 	if err := destination.sender.Send(payload, ""); err != nil {
-		return errors.New(redact(err.Error(), destination.secrets))
+		return redactError(err, destination.secrets)
 	}
 	return nil
 }
@@ -511,6 +527,14 @@ func stringSet(values []string) map[string]bool {
 		result[strings.ToLower(strings.TrimSpace(value))] = true
 	}
 	return result
+}
+
+func redactError(err error, secrets []string) error {
+	redacted := errors.New(redact(err.Error(), secrets))
+	if errors.Is(err, ErrAttachmentTooLarge) {
+		return wrapAttachmentTooLarge(redacted)
+	}
+	return redacted
 }
 
 func redact(message string, secrets []string) string {

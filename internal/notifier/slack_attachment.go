@@ -43,7 +43,11 @@ func (s *slackAttachmentSender) SendAttachment(ctx context.Context, message stri
 		return fmt.Errorf("decode Slack upload URL response: %w", err)
 	}
 	if !upload.OK || upload.UploadURL == "" || upload.FileID == "" {
-		return fmt.Errorf("Slack files.getUploadURLExternal failed: %s", upload.Error)
+		uploadErr := fmt.Errorf("Slack files.getUploadURLExternal failed: %s", upload.Error)
+		if upload.Error == "file_too_large" || upload.Error == "too_large" {
+			return wrapAttachmentTooLarge(uploadErr)
+		}
+		return uploadErr
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, upload.UploadURL, bytes.NewReader(attachment.Data))
 	if err != nil {
@@ -60,7 +64,11 @@ func (s *slackAttachmentSender) SendAttachment(ctx context.Context, message stri
 	content, _ := io.ReadAll(io.LimitReader(response.Body, 2048))
 	response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return fmt.Errorf("Slack file upload returned %s: %s", response.Status, strings.TrimSpace(string(content)))
+		uploadErr := fmt.Errorf("Slack file upload returned %s: %s", response.Status, strings.TrimSpace(string(content)))
+		if response.StatusCode == http.StatusRequestEntityTooLarge {
+			return wrapAttachmentTooLarge(uploadErr)
+		}
+		return uploadErr
 	}
 	files, _ := json.Marshal([]map[string]string{{"id": upload.FileID, "title": filename}})
 	completed, err := s.slackForm(ctx, "/files.completeUploadExternal", url.Values{"files": {string(files)}, "channel_id": {s.channel}, "initial_comment": {message}})
@@ -94,7 +102,11 @@ func (s *slackAttachmentSender) slackForm(ctx context.Context, path string, valu
 	defer response.Body.Close()
 	content, _ := io.ReadAll(io.LimitReader(response.Body, 16<<10))
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, fmt.Errorf("Slack API returned %s: %s", response.Status, strings.TrimSpace(string(content)))
+		apiErr := fmt.Errorf("Slack API returned %s: %s", response.Status, strings.TrimSpace(string(content)))
+		if response.StatusCode == http.StatusRequestEntityTooLarge {
+			return nil, wrapAttachmentTooLarge(apiErr)
+		}
+		return nil, apiErr
 	}
 	return content, nil
 }

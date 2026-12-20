@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"mime"
 	"net"
 	"net/mail"
 	"net/smtp"
+	"net/textproto"
 	"strings"
 	"time"
 
@@ -98,7 +100,12 @@ func (s *smtpAttachmentSender) SendAttachment(ctx context.Context, message strin
 		return fmt.Errorf("write SMTP message: %w", err)
 	}
 	if err := data.Close(); err != nil {
-		return fmt.Errorf("finish SMTP message: %w", err)
+		closeErr := fmt.Errorf("finish SMTP message: %w", err)
+		var protoErr *textproto.Error
+		if errors.As(err, &protoErr) && protoErr.Code == 552 {
+			return wrapAttachmentTooLarge(closeErr)
+		}
+		return closeErr
 	}
 	if err := client.Quit(); err != nil {
 		return fmt.Errorf("finish SMTP session: %w", err)

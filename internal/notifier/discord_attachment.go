@@ -32,14 +32,10 @@ func newDiscordAttachmentSender(option *discord.Options) *discordAttachmentSende
 	}
 }
 
-func (s *discordAttachmentSender) SendAttachment(ctx context.Context, message string, attachment Attachment) error {
-	message = utils.FormatMessage(message, utils.SelectFormat("", s.format), 0)
-	if len([]rune(message)) > 2000 {
-		return fmt.Errorf("Discord message exceeds the 2000-character limit")
-	}
+func (s *discordAttachmentSender) endpointURL() (string, error) {
 	endpoint, err := url.Parse(s.webhookURL)
 	if err != nil {
-		return fmt.Errorf("parse Discord webhook URL: %w", err)
+		return "", fmt.Errorf("parse Discord webhook URL: %w", err)
 	}
 	query := endpoint.Query()
 	query.Set("wait", "true")
@@ -47,6 +43,58 @@ func (s *discordAttachmentSender) SendAttachment(ctx context.Context, message st
 		query.Set("thread_id", s.threadID)
 	}
 	endpoint.RawQuery = query.Encode()
+	return endpoint.String(), nil
+}
+
+func (s *discordAttachmentSender) SendText(ctx context.Context, message string) error {
+	message = utils.FormatMessage(message, utils.SelectFormat("", s.format), 0)
+	if len([]rune(message)) > 2000 {
+		return fmt.Errorf("Discord message exceeds the 2000-character limit")
+	}
+	endpoint, err := s.endpointURL()
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{
+		"content":          message,
+		"allowed_mentions": map[string]any{"parse": []string{}},
+	}
+	if s.username != "" {
+		payload["username"] = s.username
+	}
+	if s.avatarURL != "" {
+		payload["avatar_url"] = s.avatarURL
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode Discord webhook payload: %w", err)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
+	if err != nil {
+		return fmt.Errorf("create Discord webhook request: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := s.client.Do(request)
+	if err != nil {
+		return fmt.Errorf("send Discord message: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		content, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
+		return fmt.Errorf("Discord webhook returned %s: %s", response.Status, strings.TrimSpace(string(content)))
+	}
+	return nil
+}
+
+func (s *discordAttachmentSender) SendAttachment(ctx context.Context, message string, attachment Attachment) error {
+	message = utils.FormatMessage(message, utils.SelectFormat("", s.format), 0)
+	if len([]rune(message)) > 2000 {
+		return fmt.Errorf("Discord message exceeds the 2000-character limit")
+	}
+	endpoint, err := s.endpointURL()
+	if err != nil {
+		return err
+	}
 
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
@@ -83,7 +131,7 @@ func (s *discordAttachmentSender) SendAttachment(ctx context.Context, message st
 		return fmt.Errorf("finish Discord attachment: %w", err)
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), &body)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
 	if err != nil {
 		return fmt.Errorf("create Discord webhook request: %w", err)
 	}
@@ -95,9 +143,23 @@ func (s *discordAttachmentSender) SendAttachment(ctx context.Context, message st
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		content, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
-		return fmt.Errorf("Discord webhook returned %s: %s", response.Status, strings.TrimSpace(string(content)))
+		err := fmt.Errorf("Discord webhook returned %s: %s", response.Status, strings.TrimSpace(string(content)))
+		if isDiscordPayloadTooLarge(response.StatusCode, content) {
+			return wrapAttachmentTooLarge(err)
+		}
+		return err
 	}
 	return nil
+}
+
+func isDiscordPayloadTooLarge(statusCode int, body []byte) bool {
+	if statusCode == http.StatusRequestEntityTooLarge {
+		return true
+	}
+	var payload struct {
+		Code int `json:"code"`
+	}
+	return json.Unmarshal(body, &payload) == nil && payload.Code == 40005
 }
 
 func safeAttachmentName(value string) string {

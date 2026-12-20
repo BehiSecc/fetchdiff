@@ -82,6 +82,7 @@ type Attachment struct {
 
 type DeliveryState struct {
 	NextChunk     int       `json:"next_chunk"`
+	TextOnly      bool      `json:"text_only,omitempty"`
 	Attempts      int       `json:"attempts"`
 	NextAttemptAt time.Time `json:"next_attempt_at"`
 	LastAttemptAt time.Time `json:"last_attempt_at,omitempty"`

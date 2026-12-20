@@ -92,10 +92,12 @@ func (d *Dispatcher) drainEvent(ctx context.Context, event model.Notification, r
 			d.fail(event.ID, key, &state, fmt.Errorf("notification destination %q is no longer configured", key), report)
 			continue
 		}
+		attach := !state.TextOnly && event.Attachment != nil && d.client.SupportsAttachment(key)
 		chunks := textChunks
-		attach := event.Attachment != nil && d.client.SupportsAttachment(key)
 		if attach {
 			chunks = []string{event.Text}
+		} else if state.TextOnly && event.Attachment != nil {
+			chunks = SplitMessage(attachmentOmittedText(event), ChunkLimit)
 		}
 		failed := false
 		for state.NextChunk < len(chunks) {
@@ -116,6 +118,13 @@ func (d *Dispatcher) drainEvent(ctx context.Context, event model.Notification, r
 				message.Attachment = &Attachment{Name: event.Attachment.Name, ContentType: event.Attachment.ContentType, Data: event.Attachment.Data}
 			}
 			if err := d.client.Send(ctx, key, message); err != nil {
+				if attach && errors.Is(err, ErrAttachmentTooLarge) {
+					attach = false
+					state.TextOnly = true
+					state.NextChunk = 0
+					chunks = SplitMessage(attachmentOmittedText(event), ChunkLimit)
+					continue
+				}
 				d.fail(event.ID, key, &state, err, report)
 				failed = true
 				break

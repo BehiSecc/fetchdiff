@@ -54,7 +54,11 @@ func (s *customAttachmentSender) SendAttachment(ctx context.Context, message str
 	defer response.Body.Close()
 	content, _ := io.ReadAll(io.LimitReader(response.Body, 32<<10))
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return fmt.Errorf("custom notification for id %s returned HTTP %s: %s", s.sender.option.ID, response.Status, strings.TrimSpace(string(content)))
+		respErr := fmt.Errorf("custom notification for id %s returned HTTP %s: %s", s.sender.option.ID, response.Status, strings.TrimSpace(string(content)))
+		if response.StatusCode == http.StatusRequestEntityTooLarge {
+			return wrapAttachmentTooLarge(respErr)
+		}
+		return respErr
 	}
 	return nil
 }

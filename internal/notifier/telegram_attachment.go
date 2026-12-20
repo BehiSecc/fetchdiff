@@ -76,7 +76,12 @@ func (s *telegramAttachmentSender) SendAttachment(ctx context.Context, message s
 		if result.Description == "" {
 			result.Description = strings.TrimSpace(string(content))
 		}
-		return fmt.Errorf("Telegram API returned %s: %s", response.Status, result.Description)
+		apiErr := fmt.Errorf("Telegram API returned %s: %s", response.Status, result.Description)
+		lower := strings.ToLower(result.Description)
+		if response.StatusCode == http.StatusRequestEntityTooLarge || strings.Contains(lower, "file is too big") || strings.Contains(lower, "request entity too large") {
+			return wrapAttachmentTooLarge(apiErr)
+		}
+		return apiErr
 	}
 	return nil
 }
